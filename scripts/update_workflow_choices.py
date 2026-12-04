@@ -31,7 +31,7 @@ MATRIX_FILES = {
 # 设置后，sync_matrix_file 只会追加白名单内的子版本，
 # 白名单外的老条目也不会被主动删除——需要精简矩阵时请手工改 yml。
 ALLOWED_SUBLEVELS = {
-    "android12/5.10": {"226", "236", "237"},
+    "android12/5.10": {"149", "226", "236", "237"},
 }
 
 ITEM_INDENT = "          - "
