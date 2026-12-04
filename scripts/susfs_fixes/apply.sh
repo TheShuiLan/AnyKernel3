@@ -730,6 +730,138 @@ if [[ -f fs/statfs.c ]] && grep -qF 'susfs_sus_kstat_spoof_vfs_statfs(' fs/statf
   sed -i '/^#endif \/\/ #ifndef KSU_SUSFS_DEF_H$/i struct inode;\nstruct kstatfs;\nextern int susfs_sus_kstat_spoof_vfs_statfs(struct inode *inode, struct kstatfs *buf, bool *is_fuse);' "$SUSFS_DEF_H"
 fi
 
+# 上游 5.10.276（android12-5.10-lts）在 vfs_statx() 的 vfs_getattr() 之后新增了
+#   if (error)
+#           goto out_path;
+# 主补丁 fs/stat.c 的第 6 个 hunk 以「vfs_getattr() 紧跟 stat->mnt_id」为上下文，
+# 该行被插入后 hunk 整段失配被拒。此时同一文件的前 5 个 hunk 已生效，
+# vfs_statx() 里留下了 `struct filename *fname = NULL;` 声明却没有任何使用点，
+# clang -Werror,-Wunused-variable 直接中断编译（LTS job 实测）。
+# 该 hunk 属于真实缺失，按补丁原意在两种结构上都可安全落地，故手工补齐：
+#   - retry: 之后：SUSFS 用 getname_flags()+filename_lookup() 接管路径解析，
+#     并把 ksu_handle_stat() 挂到 su compat 分支；orig_flow: 标签供跳过接管时汇合。
+#   - vfs_getattr() 之后：SUS_KSTAT 命中时清标记并跳到 bypass_orig_flow，
+#     跳过 mnt_id 回写（该分支语义与补丁原文一致，仅位置按新上下文顺延）。
+# susfs_is_current_proc_no_su() 来自 susfs_def.h（stat.c 已 include），
+# filename_lookup() 来自 namei.h（stat.c 已 include），无隐式声明风险。
+fix_susfs_stat_vfs_statx() {
+  [[ -f fs/stat.c && -f fs/stat.c.rej ]] || return 0
+  # 仅处理本 hunk：拒绝文件里必须含该函数的 SUSFS 分支
+  grep -qF 'ksu_handle_stat(&dfd, &fname, &flags);' fs/stat.c.rej || return 0
+  # 已补齐（含使用点）则无需处理
+  if grep -qF 'filename_lookup(dfd, fname, lookup_flags, &path, NULL);' fs/stat.c; then
+    return 0
+  fi
+
+  VFS_STATX_BODY="$(sed -n '/^static int vfs_statx(int dfd, const char __user \*filename, int flags,/,/^}/p' fs/stat.c)"
+  if [[ -z "$VFS_STATX_BODY" ]]; then
+    echo "::warning title=stat.c 冲突::未找到 vfs_statx()，保留 .rej 供排查"
+    return 0
+  fi
+
+  echo "为 vfs_statx 手工补入 SUSFS 路径解析与 SUS_KSTAT 分支（5.10.276 上下文漂移）"
+  python3 - <<'PYEOF'
+import sys
+
+p = "fs/stat.c"
+s = open(p, encoding="utf-8", errors="surrogateescape").read()
+
+start = s.find("static int vfs_statx(int dfd, const char __user *filename, int flags,")
+end = s.find("\n}\n", start)
+if start < 0 or end < 0:
+    print("::error::fs/stat.c: 未找到 vfs_statx 函数体")
+    raise SystemExit(1)
+
+body = s[start:end]
+
+# ---- 1) retry: 之后插入 SUSFS 路径解析接管 ----
+retry_needle = "retry:\n\terror = user_path_at(dfd, filename, lookup_flags, &path);\n"
+retry_insert = (
+    "retry:\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\tfname = getname_flags(filename, lookup_flags, NULL);\n"
+    "\n"
+    "\tif (likely(susfs_is_current_proc_no_su()))\n"
+    "\t\tgoto orig_flow;\n"
+    "\n"
+    "\tif (static_branch_likely(&ksu_su_compat_enabled)) {\n"
+    "\t\tif (unlikely(__ksu_is_allow_uid_for_current(current_uid().val)))\n"
+    "\t\t\tksu_handle_stat(&dfd, &fname, &flags);\n"
+    "\t}\n"
+    "\n"
+    "orig_flow:\n"
+    "\terror = filename_lookup(dfd, fname, lookup_flags, &path, NULL);\n"
+    "\t// no putname(fname) here as filename_lookup() has it done for us already;\n"
+    "#else\n"
+    "\terror = user_path_at(dfd, filename, lookup_flags, &path);\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS\n"
+)
+
+# ---- 2) vfs_getattr 之后插入 SUS_KSTAT 分支 ----
+# 补丁原文的顺序是：
+#     error = vfs_getattr(...);
+#     <SUS_KSTAT 命中 -> 清标记 -> goto bypass_orig_flow>
+#     stat->mnt_id = real_mount(path.mnt)->mnt_id;
+#  bypass_orig_flow:
+#     stat->result_mask |= STATX_MNT_ID;
+# 即「命中 SUS_KSTAT 时跳过 mnt_id 回写」。5.10.276 在 vfs_getattr 与
+# stat->mnt_id 之间插入了 `if (error) goto out_path;`，因此 SUS_KSTAT 检查
+# 必须放在该 error 检查之后，否则 vfs_getattr 失败时会用未填充的 stat 判断。
+getattr_needle = "\terror = vfs_getattr(&path, stat, request_mask, flags);\n"
+err_check_needle = "\tif (error)\n\t\tgoto out_path;\n"
+kstat_block = (
+    "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+    "\tif (stat->result_mask & (STATX_SUS_KSTAT_FUSE | STATX_SUS_KSTAT)) {\n"
+    "\t\tstat->result_mask &= ~(STATX_SUS_KSTAT_FUSE | STATX_SUS_KSTAT);\n"
+    "\t\tgoto bypass_orig_flow;\n"
+    "\t}\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+)
+mntid_needle = "\tstat->mnt_id = real_mount(path.mnt)->mnt_id;\n"
+mntid_replacement = (
+    "\tstat->mnt_id = real_mount(path.mnt)->mnt_id;\n"
+    "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+    "bypass_orig_flow:\n"
+    "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+)
+
+if body.count(getattr_needle) != 1:
+    print("::error::vfs_statx: vfs_getattr 调用点非预期（count=%d），跳过" % body.count(getattr_needle))
+    raise SystemExit(1)
+if body.count(mntid_needle) != 1:
+    print("::error::vfs_statx: mnt_id 回写点非预期（count=%d），跳过" % body.count(mntid_needle))
+    raise SystemExit(1)
+
+new_body = body.replace(retry_needle, retry_insert, 1)
+
+# 2a) mnt_id 回写之后放 bypass_orig_flow 标签
+new_body = new_body.replace(mntid_needle, mntid_replacement, 1)
+
+# 2b) SUS_KSTAT 检查插在 error 检查之后（有 error 检查时）或 vfs_getattr 之后
+if new_body.count(getattr_needle + err_check_needle) == 1:
+    new_body = new_body.replace(
+        getattr_needle + err_check_needle,
+        getattr_needle + err_check_needle + kstat_block, 1)
+else:
+    new_body = new_body.replace(getattr_needle, getattr_needle + kstat_block, 1)
+
+s = s[:start] + new_body + s[end:]
+open(p, "w", encoding="utf-8", errors="surrogateescape").write(s)
+print("vfs_statx: 已补入 SUSFS 路径解析与 SUS_KSTAT 分支")
+PYEOF
+
+  # 校验补齐结果；失败则保留 .rej 并由下方汇总报告，不误删证据
+  if grep -qF 'filename_lookup(dfd, fname, lookup_flags, &path, NULL);' fs/stat.c \
+    && grep -qF 'bypass_orig_flow:' fs/stat.c; then
+    echo "fs/stat.c 拒绝内容已补齐，剔除 .rej"
+    rm -f fs/stat.c.rej
+  else
+    echo "::warning title=stat.c 冲突::手工补齐失败，保留 .rej 供排查"
+  fi
+}
+
+fix_susfs_stat_vfs_statx
+
 # 在编译前报告 SUSFS 主补丁产生的冲突文件，上游自带的已提交 .rej 不计入
 mapfile -t SUSFS_REJ_FILES < <(list_untracked_rej)
 SUSFS_REJ_COUNT=${#SUSFS_REJ_FILES[@]}
