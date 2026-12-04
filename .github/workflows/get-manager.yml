@@ -75,6 +75,11 @@ on:
         required: false
         type: string
         default: ""
+      skip_manager:
+        description: "跳过管理器与模块拉取（开启时本工作流直接跳过，内核构建不受影响，产物不含管理器 APK / SUSFS 模块）"
+        required: false
+        type: boolean
+        default: false
     outputs:
       susVer:
         description: "The fetched SUSFS version number"
@@ -106,6 +111,9 @@ on:
 
 jobs:
   get_ksu_manager:
+    # 开关关闭时整个 job 跳过；下游 requires 该 job 时按「被跳过而非失败」处理，
+    # 不会因 needs 未满足而阻断构建
+    if: ${{ !inputs.skip_manager }}
     runs-on: ubuntu-24.04
     outputs:
       # 输出1: KSU版本号
