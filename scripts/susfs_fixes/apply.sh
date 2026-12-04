@@ -80,8 +80,12 @@ verify_finasu_native_susfs() {
     || { echo "::error::FinaSU setuid_hook.c 缺少三参数 ksu_handle_setresuid（上游结构可能已变化）" >&2; exit 1; }
 
   # my_* 符号已全局导出（6.6/6.12 主补丁在 security/selinux/{hooks,selinuxfs}.c 内联调用）
+  # 上游会给这些定义加链接属性前缀，如 my_setprocattr 现写作
+  #   KSU_SETPROCATTR_LINKAGE int __nocfi my_setprocattr(...)
+  # 故不能假定返回类型紧贴行首：允许定义前存在任意修饰（链接宏、__nocfi、
+  # static/inline 等），只要求「行首到函数名之间不含 = ; { 」即不是调用或赋值。
   for SYM in my_write_context my_write_access my_setprocattr; do
-    grep -qE "^(ssize_t|int) $SYM\(" "$FINASU_KSU/feature/selinux_hide.c" \
+    grep -qE "^[^=;{]*(ssize_t|int)[^=;{]*[[:space:]*]$SYM\(" "$FINASU_KSU/feature/selinux_hide.c" \
       || { echo "::error::FinaSU selinux_hide.c 未全局导出 $SYM（SUSFS 内联 SELinux 钩子将无法链接）" >&2; exit 1; }
   done
 
